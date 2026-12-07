@@ -53,6 +53,19 @@ export class GoogleDriveProvider {
     this.folders = null; // { rootId, eventsId, filesId }
     this.metaFileId = null;
     this.tokenClient = null;
+    this._refreshPromise = null;
+    this.authNeedsInteraction = false;
+
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('storage', (ev) => {
+        if (ev.key !== TOKEN_STORAGE_KEY) return;
+        const fresh = this._loadAuth();
+        this.auth = fresh;
+        if (fresh?.accessToken && Date.now() < (fresh.expiresAt || 0)) {
+          this.authNeedsInteraction = false;
+        }
+      });
+    }
   }
 
   _loadAuth() {
@@ -100,7 +113,11 @@ export class GoogleDriveProvider {
   }
 
   isConnected() {
-    return Boolean(this.auth && this.auth.accessToken && Date.now() < (this.auth.expiresAt || 0));
+    return Boolean(this.auth && (this.auth.accessToken || (this.auth.clientId && this.auth.email)));
+  }
+
+  needsReauth() {
+    return Boolean(this.authNeedsInteraction);
   }
 
   hasSavedSession() {
@@ -110,7 +127,9 @@ export class GoogleDriveProvider {
   getAccountInfo() {
     return {
       providerName: 'Google Drive',
-      accountLabel: this.auth?.email || (this.isConnected() ? '已连接 Google Drive' : '需要授权登录')
+      accountLabel: this.authNeedsInteraction
+        ? '登录会话已过期，点击重新授权'
+        : this.auth?.email || (this.isConnected() ? '已连接 Google Drive' : '需要授权登录')
     };
   }
 
@@ -182,33 +201,61 @@ export class GoogleDriveProvider {
   }
 
   async _ensureToken() {
-    if (this.isConnected()) return this.auth.accessToken;
-    // Try silent GIS refresh if clientId exists
-    if (this.auth?.clientId && globalThis.google?.accounts?.oauth2) {
-      try {
-        const resp = await new Promise((resolve, reject) => {
-          const client = globalThis.google.accounts.oauth2.initTokenClient({
-            client_id: this.auth.clientId,
-            scope: SCOPES,
-            hint: this.auth.email || undefined,
-            callback: (r) => (r.error ? reject(new Error(r.error)) : resolve(r)),
-            error_callback: (e) => reject(e)
-          });
-          client.requestAccessToken({ prompt: '' });
-        });
-        this._saveAuth({
-          ...this.auth,
-          accessToken: resp.access_token,
-          expiresAt: Date.now() + (Number(resp.expires_in || 3500) - 60) * 1000
-        });
-        return this.auth.accessToken;
-      } catch {
-        // fall through to re-auth error
-      }
+    const latest = this._loadAuth();
+    if (latest) this.auth = latest;
+    if (this.auth?.accessToken && Date.now() < (this.auth.expiresAt || 0)) {
+      this.authNeedsInteraction = false;
+      return this.auth.accessToken;
     }
-    const err = new Error('Google Drive 访问令牌已过期，请在设置中重新授权');
-    err.code = 'AUTH_EXPIRED';
-    throw err;
+    if (this._refreshPromise) {
+      return this._refreshPromise;
+    }
+    this._refreshPromise = (async () => {
+      // Auto-load GIS script if needed and attempt silent refresh
+      if (this.auth?.clientId) {
+        try {
+          await loadGisScript();
+          if (globalThis.google?.accounts?.oauth2) {
+            const resp = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error('GIS silent timeout')), 12000);
+              const client = globalThis.google.accounts.oauth2.initTokenClient({
+                client_id: this.auth.clientId,
+                scope: SCOPES,
+                hint: this.auth.email || undefined,
+                callback: (r) => {
+                  clearTimeout(timer);
+                  r.error ? reject(new Error(r.error)) : resolve(r);
+                },
+                error_callback: (e) => {
+                  clearTimeout(timer);
+                  reject(e);
+                }
+              });
+              client.requestAccessToken({ prompt: '' });
+            });
+            this._saveAuth({
+              ...this.auth,
+              accessToken: resp.access_token,
+              expiresAt: Date.now() + (Number(resp.expires_in || 3500) - 60) * 1000
+            });
+            this.authNeedsInteraction = false;
+            appLog.info('GoogleDrive', '访问令牌静默刷新成功');
+            return this.auth.accessToken;
+          }
+        } catch (e) {
+          appLog.warn('GoogleDrive', `静默刷新令牌未命中: ${e?.message || e}`);
+        }
+      }
+      this.authNeedsInteraction = true;
+      const err = new Error('Google Drive 访问令牌已过期，请在设置中重新授权');
+      err.code = 'AUTH_EXPIRED';
+      throw err;
+    })();
+    try {
+      return await this._refreshPromise;
+    } finally {
+      this._refreshPromise = null;
+    }
   }
 
   async disconnect() {
@@ -222,6 +269,7 @@ export class GoogleDriveProvider {
     this._saveAuth(null);
     this.folders = null;
     this.metaFileId = null;
+    this.authNeedsInteraction = false;
   }
 
   async _apiFetch(url, options = {}) {

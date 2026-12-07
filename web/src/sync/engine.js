@@ -87,11 +87,12 @@ export class SyncEngine {
 
     // 4. Kick off initial sync if connected (with one automatic retry on cold-start network hiccup)
     const provider = this.getActiveProvider();
-    if (provider.isConnected()) {
+    if (provider.isConnected() && !provider.needsReauth?.()) {
       this.syncNow({ silent: true }).then((res) => {
-        if (res && !res.ok && res.reason !== 'not_connected') {
+        if (res && !res.ok && res.reason !== 'not_connected' && !this.getActiveProvider().needsReauth?.()) {
           setTimeout(() => {
-            if (navigator.onLine && this.getActiveProvider().isConnected()) {
+            const p = this.getActiveProvider();
+            if (navigator.onLine && p.isConnected() && !p.needsReauth?.()) {
               appLog.info('Init', '启动首次同步受网络波动影响，正在自动重试...');
               this.syncNow({ silent: true });
             }
@@ -102,13 +103,21 @@ export class SyncEngine {
 
     this.restartAutoPoll();
 
-    window.addEventListener('online', () => {
-      if (this.getActiveProvider().isConnected()) this.syncNow({ silent: true });
-    });
+    let wakeTimer = null;
+    const scheduleWakeSync = (delayMs = 1200) => {
+      if (wakeTimer) clearTimeout(wakeTimer);
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        const p = this.getActiveProvider();
+        if (!document.hidden && navigator.onLine && p.isConnected() && !p.needsReauth?.()) {
+          this.syncNow({ silent: true });
+        }
+      }, delayMs);
+    };
+
+    window.addEventListener('online', () => scheduleWakeSync(1500));
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && this.getActiveProvider().isConnected()) {
-        this.syncNow({ silent: true });
-      }
+      if (!document.hidden) scheduleWakeSync(900);
     });
   }
 
@@ -117,7 +126,8 @@ export class SyncEngine {
     const sec = Number(store.settings.autoSyncSec || 0);
     if (sec >= 5) {
       this.pollTimer = setInterval(() => {
-        if (!document.hidden && navigator.onLine && this.getActiveProvider().isConnected()) {
+        const p = this.getActiveProvider();
+        if (!document.hidden && navigator.onLine && p.isConnected() && !p.needsReauth?.()) {
           if (this.syncing && Date.now() - this.lastSyncActivityAt < STALE_SYNC_IDLE_MS) {
             return;
           }
@@ -139,14 +149,16 @@ export class SyncEngine {
   _refreshSyncBanner(extra = {}) {
     const p = this.getActiveProvider();
     const info = p.getAccountInfo();
+    const needsReauth = Boolean(p.needsReauth?.());
     let status = 'local';
     if (this.syncing) status = 'syncing';
-    else if (extra.errorMessage) status = 'error';
+    else if (needsReauth || extra.errorMessage) status = 'error';
     else if (p.isConnected()) status = 'connected';
     else if (p.id !== 'local') status = 'error';
 
     store.setSyncState({
       status,
+      needsReauth,
       providerName: info.providerName,
       accountLabel: info.accountLabel,
       ...extra
@@ -613,11 +625,21 @@ export class SyncEngine {
       });
       return { ok: failedDownloads === 0, pulled: pulled.length, pushed: pushedCount, failedDownloads };
     } catch (err) {
+      if (err?.code === 'AUTH_SILENT_REDIRECTING') {
+        if (isActiveRun()) {
+          this.syncing = false;
+        }
+        return { ok: false, redirecting: true };
+      }
       appLog.error('Sync', `同步异常中断: ${err?.message || err}`);
       console.error('[SyncEngine]', err);
       if (isActiveRun()) {
         this.syncing = false;
-        this._refreshSyncBanner({ errorMessage: err.message || '同步失败' });
+        const displayMsg =
+          err?.code === 'AUTH_EXPIRED'
+            ? '登录会话已过期，点击一键恢复登录'
+            : err.message || '同步失败';
+        this._refreshSyncBanner({ errorMessage: displayMsg });
       }
       if (!silent) throw err;
       return { ok: false, error: err.message };

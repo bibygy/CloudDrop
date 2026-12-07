@@ -135,7 +135,9 @@ def validate_safe_filename(name: str) -> str | None:
 
 
 class CloudDropServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously;
+    # disable it on Windows so only one CloudDrop companion instance owns the port!
+    allow_reuse_address = platform.system() != "Windows"
     daemon_threads = True
 
     def __init__(self, server_address, data_dir: Path, lan_url: str | None, log_file: Path | None = None):
@@ -683,6 +685,13 @@ def main() -> int:
     try:
         server = CloudDropServer((bind_host, args.port), data_dir=data_dir, lan_url=lan_url, log_file=log_path)
     except OSError as exc:
+        # If another CloudDrop instance just won the bind race milliseconds earlier, reuse it cleanly
+        time.sleep(0.35)
+        if is_clouddrop_running(args.port):
+            logger.info("检测到并发启动的后台已在运行 (%s)，直接打开应用窗口", local_url)
+            if not args.no_browser:
+                launch_app_window(local_url, args.panel)
+            return 0
         logger.error("端口 %d 启动失败: %s", args.port, exc)
         return 1
 

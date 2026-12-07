@@ -246,6 +246,9 @@ function bindGlobalUiEvents() {
       openSettingsModal('cloud');
       return;
     }
+    if (p.needsReauth?.()) {
+      p.authNeedsInteraction = false;
+    }
     try {
       const res = await syncEngine.syncNow({ silent: false });
       if (res?.ok && !res.skipped) {
@@ -256,6 +259,9 @@ function bindGlobalUiEvents() {
         showToast(msg, 'success', 1800);
       }
     } catch (err) {
+      if (err?.code === 'AUTH_EXPIRED') {
+        openSettingsModal('cloud');
+      }
       showToast(err.message || '同步失败', 'error', 3600);
     }
   });
@@ -479,7 +485,40 @@ function bindGlobalUiEvents() {
   });
 }
 
+// Fast-path handler for hidden silent-renewal iframes (`prompt=none` OAuth callbacks):
+// forwards code/error directly to parent window without booting IndexedDB or UI!
+function tryHandleSilentAuthIframeCallback() {
+  if (window.self === window.top) return false;
+  const params = new URLSearchParams(window.location.search);
+  const state = params.get('state') || '';
+  if (!state.startsWith('od_silent_')) return false;
+  const payload = {
+    type: 'clouddrop_onedrive_silent_cb',
+    state,
+    code: params.get('code') || '',
+    error: params.get('error') || '',
+    error_description: params.get('error_description') || ''
+  };
+  try {
+    window.parent.postMessage(payload, window.location.origin);
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('clouddrop_onedrive_auth_channel');
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
 async function bootstrap() {
+  if (tryHandleSilentAuthIframeCallback()) return;
+
   // Support ?panel=1 launch flag (Edge Drop narrow side-panel mode)
   const params = new URLSearchParams(window.location.search);
   if (params.get('panel') === '1') {

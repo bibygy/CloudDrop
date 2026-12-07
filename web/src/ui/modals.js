@@ -80,7 +80,9 @@ function renderCloudTab(bodyEl) {
   const originUri = window.location.origin;
 
   const gdriveConnected = syncEngine.providers.gdrive.isConnected();
+  const gdriveExpired = syncEngine.providers.gdrive.needsReauth?.();
   const onedriveConnected = syncEngine.providers.onedrive.isConnected();
+  const onedriveExpired = syncEngine.providers.onedrive.needsReauth?.();
   const lanServer = syncEngine.providers.local.serverAvailable;
   const lanUrl = syncEngine.providers.local.serverInfo?.lanUrl || '';
 
@@ -91,8 +93,8 @@ function renderCloudTab(bodyEl) {
       <div class="form-group">
         <label class="form-label" for="input-gdrive-cid">
           <span>Google OAuth Client ID</span>
-          <span style="font-size:11.5px;color:${gdriveConnected ? 'var(--dsw-alias-success)' : 'var(--dsw-alias-ink-tertiary)'}">
-            ${gdriveConnected ? '● 已连接' : '○ 未连接'}
+          <span style="font-size:11.5px;color:${gdriveExpired ? 'var(--dsw-alias-warning, #d97706)' : gdriveConnected ? 'var(--dsw-alias-success)' : 'var(--dsw-alias-ink-tertiary)'}">
+            ${gdriveExpired ? '● 登录已过期' : gdriveConnected ? '● 已连接' : '○ 未连接'}
           </span>
         </label>
         <input class="text-input mono" id="input-gdrive-cid" type="text"
@@ -136,8 +138,8 @@ function renderCloudTab(bodyEl) {
       <div class="form-group">
         <label class="form-label" for="input-od-cid">
           <span>Microsoft Entra (Azure) 应用 Client ID</span>
-          <span style="font-size:11.5px;color:${onedriveConnected ? 'var(--dsw-alias-success)' : 'var(--dsw-alias-ink-tertiary)'}">
-            ${onedriveConnected ? '● 已连接' : '○ 未连接'}
+          <span style="font-size:11.5px;color:${onedriveExpired ? 'var(--dsw-alias-warning, #d97706)' : onedriveConnected ? 'var(--dsw-alias-success)' : 'var(--dsw-alias-ink-tertiary)'}">
+            ${onedriveExpired ? '● 登录已过期' : onedriveConnected ? '● 已连接' : '○ 未连接'}
           </span>
         </label>
         <input class="text-input mono" id="input-od-cid" type="text"
@@ -155,7 +157,7 @@ function renderCloudTab(bodyEl) {
       </div>
 
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-primary" id="btn-connect-od" type="button">${ICONS.cloud}<span>${onedriveConnected ? '重新授权 OneDrive' : '连接 OneDrive'}</span></button>
+        <button class="btn btn-primary" id="btn-connect-od" type="button">${ICONS.cloud}<span>${onedriveExpired ? '一键恢复 OneDrive 登录' : onedriveConnected ? '重新授权 OneDrive' : '连接 OneDrive'}</span></button>
         <button class="btn btn-secondary" id="btn-connect-od-redirect" type="button">当前页跳转授权</button>
         ${onedriveConnected ? `<button class="btn btn-danger" id="btn-disconnect-od" type="button">断开连接</button>` : ''}
       </div>

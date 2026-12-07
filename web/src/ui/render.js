@@ -132,6 +132,8 @@ export function renderChrome() {
     const timeNote =
       s.status === 'syncing'
         ? '同步中...'
+        : s.needsReauth
+        ? '一键恢复登录'
         : s.errorMessage
         ? '点击重新连接'
         : s.pendingCount > 0

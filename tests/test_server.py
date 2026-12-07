@@ -258,4 +258,19 @@ def test_logs_api_read_and_clear(tmp_path: Path):
         srv.server_close()
 
 
+def test_windows_exclusive_port_binding(tmp_path: Path):
+    import platform as _plat
+
+    if _plat.system() != "Windows":
+        return
+    assert clouddrop.CloudDropServer.allow_reuse_address is False
+    srv1 = clouddrop.CloudDropServer(("127.0.0.1", 0), data_dir=tmp_path, lan_url=None)
+    port = srv1.server_address[1]
+    try:
+        with pytest.raises(OSError):
+            clouddrop.CloudDropServer(("127.0.0.1", port), data_dir=tmp_path, lan_url=None)
+    finally:
+        srv1.server_close()
+
+
 

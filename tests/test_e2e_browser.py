@@ -519,6 +519,148 @@ def run_e2e(screenshot_dir: Path | None = None) -> None:
         assert large_upload_ok["partAOk"] is True, f"Large upload heartbeat lock regression failed: {large_upload_ok}"
         assert large_upload_ok["partBOk"] is True, f"OneDrive chunk retry/resume regression failed: {large_upload_ok}"
 
+        # 7. Regression test: OneDrive 24h SPA refresh-token expiration (AADSTS700084) auto-recovers
+        #    via silent iframe renewal, real hidden-iframe callback forwards code without booting UI,
+        #    transient 429 on /token retries cleanly, and multi-state PKCE never collides!
+        auth_resilience_ok = cdp.eval(
+            """
+            (async () => {
+              const { OneDriveProvider } = await import('/src/providers/onedrive.js');
+
+              // Part A: Real hidden-iframe callback fast-path in main.js
+              const iframeCb = await new Promise((resolve) => {
+                const iframe = document.createElement('iframe');
+                iframe.style.display = 'none';
+                const onMsg = (ev) => {
+                  if (ev.data?.type === 'clouddrop_onedrive_silent_cb' && ev.data.state === 'od_silent_e2e_1') {
+                    window.removeEventListener('message', onMsg);
+                    clearTimeout(t);
+                    iframe.remove();
+                    resolve(ev.data);
+                  }
+                };
+                window.addEventListener('message', onMsg);
+                const t = setTimeout(() => {
+                  window.removeEventListener('message', onMsg);
+                  iframe.remove();
+                  resolve(null);
+                }, 5000);
+                iframe.src = `${window.location.origin}/?code=mock_silent_code_42&state=od_silent_e2e_1`;
+                document.body.appendChild(iframe);
+              });
+              const partAOk = iframeCb?.code === 'mock_silent_code_42' && iframeCb?.state === 'od_silent_e2e_1';
+
+              // Part B: Multi-state PKCE map handles overlapping states cleanly
+              const od = new OneDriveProvider();
+              od._savePkceState({ state: 'od_overlap_1', verifier: 'v1', clientId: 'cid1' });
+              od._savePkceState({ state: 'od_overlap_2', verifier: 'v2', clientId: 'cid1' });
+              const p1 = od._peekPkceState('od_overlap_1');
+              const p2 = od._peekPkceState('od_overlap_2');
+              od._deletePkceState('od_overlap_1');
+              const p1Gone = od._peekPkceState('od_overlap_1');
+              const p2Still = od._peekPkceState('od_overlap_2');
+              od._deletePkceState('od_overlap_2');
+              const partBOk = p1?.verifier === 'v1' && p2?.verifier === 'v2' && p1Gone === null && p2Still?.verifier === 'v2';
+
+              // Part C: AADSTS700084 (24h SPA limit) auto-triggers _silentIframeRenew and recovers transparently!
+              const origFetch = window.fetch;
+              let silentRenewCalls = 0;
+              let tokenHits = 0;
+              let partCOk = false;
+              let partDOk = false;
+              let partEOk = false;
+              try {
+                od._saveAuth({
+                  clientId: 'test-client-id',
+                  authority: 'consumers',
+                  accessToken: 'expired_access',
+                  refreshToken: 'expired_24h_spa_rt',
+                  expiresAt: Date.now() - 10000,
+                  savedAt: Date.now() - 90000000
+                });
+                window.fetch = async (url, opts) => {
+                  if (String(url).includes('/oauth2/v2.0/token')) {
+                    tokenHits++;
+                    return new Response(
+                      JSON.stringify({
+                        error: 'invalid_grant',
+                        error_description: 'AADSTS700084: The refresh token was issued to a single page app (SPA), and therefore has a fixed, limited lifetime of 1.00:00:00.'
+                      }),
+                      { status: 400, headers: { 'Content-Type': 'application/json' } }
+                    );
+                  }
+                  return origFetch(url, opts);
+                };
+                od._silentIframeRenew = async () => {
+                  silentRenewCalls++;
+                  od._saveAuth({
+                    ...od.auth,
+                    accessToken: 'silently_renewed_token_24h',
+                    refreshToken: 'brand_new_rt',
+                    expiresAt: Date.now() + 3500 * 1000,
+                    refreshTokenIssuedAt: Date.now(),
+                    savedAt: Date.now()
+                  });
+                  return 'silently_renewed_token_24h';
+                };
+                const tok = await od._ensureToken();
+                partCOk = tok === 'silently_renewed_token_24h' && silentRenewCalls === 1 && od.needsReauth() === false;
+
+                // Part D: Transient HTTP 429 on /token retries cleanly and does NOT mark needsReauth
+                od._saveAuth({ ...od.auth, expiresAt: Date.now() - 10000 });
+                let attempt429 = 0;
+                window.fetch = async (url, opts) => {
+                  if (String(url).includes('/oauth2/v2.0/token')) {
+                    attempt429++;
+                    if (attempt429 === 1) {
+                      return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+                        status: 429,
+                        headers: { 'Content-Type': 'application/json', 'Retry-After': '1' }
+                      });
+                    }
+                    return new Response(
+                      JSON.stringify({ access_token: 'recovered_after_429', refresh_token: 'rt_429', expires_in: 3600 }),
+                      { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                  }
+                  return origFetch(url, opts);
+                };
+                const tok429 = await od._ensureToken();
+                partDOk = tok429 === 'recovered_after_429' && attempt429 === 2 && od.needsReauth() === false;
+
+                // Part E: When both refresh_token and silent renewal fail (session truly gone), flags needsReauth cleanly
+                od._saveAuth({ ...od.auth, expiresAt: Date.now() - 10000 });
+                window.fetch = async (url, opts) => {
+                  if (String(url).includes('/oauth2/v2.0/token')) {
+                    return new Response(
+                      JSON.stringify({ error: 'invalid_grant', error_description: 'AADSTS700084' }),
+                      { status: 400, headers: { 'Content-Type': 'application/json' } }
+                    );
+                  }
+                  return origFetch(url, opts);
+                };
+                od._silentIframeRenew = async () => null;
+                od._trySilentTopLevelRedirect = async () => false;
+                try {
+                  await od._ensureToken();
+                } catch (e) {
+                  partEOk = e?.code === 'AUTH_EXPIRED' && od.needsReauth() === true;
+                }
+              } finally {
+                window.fetch = origFetch;
+                await od.disconnect();
+              }
+
+              return { partAOk, partBOk, partCOk, partDOk, partEOk, iframeCb, silentRenewCalls, tokenHits };
+            })()
+            """
+        )
+        assert auth_resilience_ok["partAOk"] is True, f"Silent iframe fast-path failed: {auth_resilience_ok}"
+        assert auth_resilience_ok["partBOk"] is True, f"Multi-state PKCE store failed: {auth_resilience_ok}"
+        assert auth_resilience_ok["partCOk"] is True, f"AADSTS700084 silent renewal failed: {auth_resilience_ok}"
+        assert auth_resilience_ok["partDOk"] is True, f"Transient 429 retry failed: {auth_resilience_ok}"
+        assert auth_resilience_ok["partEOk"] is True, f"AUTH_EXPIRED needsReauth flag failed: {auth_resilience_ok}"
+
         assert not cdp.exceptions, f"Uncaught JS exceptions: {cdp.exceptions}"
         assert not cdp.console_errors, f"Console errors: {cdp.console_errors}"
         print("E2E BROWSER VERIFICATION PASSED (0 JS errors, multi-device sync OK, E2EE OK)!")

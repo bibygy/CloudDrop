@@ -7,7 +7,9 @@ import { appLog } from '../ui/logger.js';
 
 const TOKEN_STORAGE_KEY = 'clouddrop_onedrive_auth_v1';
 const PKCE_STATE_KEY = 'clouddrop_onedrive_pkce_v1';
+const SILENT_REDIR_COOLDOWN_KEY = 'clouddrop_onedrive_silent_redir_ts';
 const AUTH_CHANNEL_NAME = 'clouddrop_onedrive_auth_channel';
+const REFRESH_LOCK_NAME = 'clouddrop_onedrive_refresh_lock_v1';
 const GRAPH_API = 'https://graph.microsoft.com/v1.0';
 const SCOPES = 'Files.ReadWrite User.Read offline_access';
 const SIMPLE_LIMIT = 4 * 1024 * 1024; // 4 MB
@@ -16,6 +18,11 @@ const DESKTOP_CHUNK_SIZE = GRAPH_CHUNK_UNIT * 20; // 6.25 MiB (6,553,600 B)
 const ANDROID_BRIDGE_CHUNK_SIZE = GRAPH_CHUNK_UNIT * 5; // 1.56 MiB (1,638,400 B, safe for WebView JNI)
 const MAX_CHUNK_RETRIES = 5;
 const CHUNK_INACTIVITY_TIMEOUT_MS = 120000;
+// Microsoft Entra SPA refresh tokens have a hard 24h ceiling (AADSTS700084);
+// proactively renew via hidden iframe after 20h so the 24h clock resets invisibly.
+const PROACTIVE_RENEW_AFTER_MS = 20 * 60 * 60 * 1000;
+const SILENT_REDIR_COOLDOWN_MS = 10 * 60 * 1000;
+const PKCE_TTL_MS = 15 * 60 * 1000;
 
 const nativeHttpPending = new Map();
 let nativeHttpSeq = 0;
@@ -102,6 +109,30 @@ async function createPkcePair() {
   return { verifier, challenge };
 }
 
+async function withCrossTabRefreshLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request(REFRESH_LOCK_NAME, fn);
+  }
+  return fn();
+}
+
+function isOAuthGrantError(status, data) {
+  const errCode = String(data?.error || '').toLowerCase();
+  const desc = String(data?.error_description || '');
+  if (
+    errCode === 'invalid_grant' ||
+    errCode === 'interaction_required' ||
+    errCode === 'login_required' ||
+    errCode === 'consent_required'
+  ) {
+    return true;
+  }
+  if (/AADSTS(700084|70008|50173|50076|65001|70000|50058)/i.test(desc)) {
+    return true;
+  }
+  return status === 400 || status === 401;
+}
+
 export class OneDriveProvider {
   constructor() {
     this.id = 'onedrive';
@@ -109,6 +140,20 @@ export class OneDriveProvider {
     this.auth = this._loadAuth();
     this.workspaceReady = false;
     this._refreshPromise = null;
+    this._proactiveRenewPromise = null;
+    this._lastProactiveAttemptAt = 0;
+    this.authNeedsInteraction = false;
+
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('storage', (ev) => {
+        if (ev.key !== TOKEN_STORAGE_KEY) return;
+        const fresh = this._loadAuth();
+        this.auth = fresh;
+        if (fresh?.accessToken && Date.now() < (fresh.expiresAt || 0)) {
+          this.authNeedsInteraction = false;
+        }
+      });
+    }
   }
 
   _loadAuth() {
@@ -122,6 +167,9 @@ export class OneDriveProvider {
 
   _saveAuth(auth) {
     this.auth = auth;
+    if (auth?.accessToken && Date.now() < (auth.expiresAt || 0)) {
+      this.authNeedsInteraction = false;
+    }
     try {
       if (auth) localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(auth));
       else localStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -130,15 +178,96 @@ export class OneDriveProvider {
     }
   }
 
+  _readPkceMap() {
+    const merged = {};
+    for (const storeObj of [sessionStorage, localStorage]) {
+      try {
+        const raw = storeObj.getItem(PKCE_STATE_KEY);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.entries === 'object') {
+          Object.assign(merged, parsed.entries);
+        } else if (parsed && parsed.state) {
+          merged[parsed.state] = parsed;
+        }
+      } catch {
+        // ignore corrupt storage
+      }
+    }
+    const now = Date.now();
+    const pruned = {};
+    const validEntries = Object.values(merged)
+      .filter((rec) => rec && rec.state && (!rec.ts || now - rec.ts < PKCE_TTL_MS))
+      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+      .slice(0, 6);
+    for (const rec of validEntries) {
+      pruned[rec.state] = rec;
+    }
+    return pruned;
+  }
+
+  _writePkceMap(entries) {
+    const payload = JSON.stringify({ entries });
+    try {
+      localStorage.setItem(PKCE_STATE_KEY, payload);
+    } catch {}
+    try {
+      sessionStorage.setItem(PKCE_STATE_KEY, payload);
+    } catch {}
+  }
+
+  _savePkceState(rec) {
+    const entries = this._readPkceMap();
+    entries[rec.state] = { ...rec, ts: Date.now() };
+    this._writePkceMap(entries);
+  }
+
+  _peekPkceState(state) {
+    const entries = this._readPkceMap();
+    return entries[state] || null;
+  }
+
+  _deletePkceState(state) {
+    const entries = this._readPkceMap();
+    if (entries[state]) {
+      delete entries[state];
+      this._writePkceMap(entries);
+    }
+  }
+
   isConnected() {
     return Boolean(this.auth && (this.auth.accessToken || this.auth.refreshToken));
+  }
+
+  needsReauth() {
+    return Boolean(this.authNeedsInteraction);
   }
 
   getAccountInfo() {
     return {
       providerName: 'Microsoft OneDrive',
-      accountLabel: this.auth?.accountName || (this.isConnected() ? '已连接 OneDrive' : '需要授权登录')
+      accountLabel: this.authNeedsInteraction
+        ? '登录会话已过期，点击一键恢复'
+        : this.auth?.accountName || (this.isConnected() ? '已连接 OneDrive' : '需要授权登录')
     };
+  }
+
+  _buildAuthorizeUrl({ clientId, authority, redirectUri, state, challenge, prompt = '', loginHint = '' }) {
+    const tenant = authority === 'common' ? 'common' : 'consumers';
+    const authUrl = new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`);
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('response_mode', 'query');
+    authUrl.searchParams.set('scope', SCOPES);
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('code_challenge', challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    if (prompt) authUrl.searchParams.set('prompt', prompt);
+    if (loginHint && loginHint.includes('@')) {
+      authUrl.searchParams.set('login_hint', loginHint);
+    }
+    return authUrl;
   }
 
   // Called on app startup to complete OAuth PKCE redirect callback (`?code=...&state=od_...`)
@@ -148,38 +277,55 @@ export class OneDriveProvider {
     const state = params.get('state') || '';
     const errParam = params.get('error');
 
-    if (errParam && state.startsWith('od_')) {
+    if (!state.startsWith('od_')) return false;
+
+    const saved = this._peekPkceState(state);
+    const cleanUrl =
+      saved?.returnSearch && saved.returnSearch.includes('panel=1')
+        ? `${window.location.pathname}?panel=1`
+        : window.location.pathname;
+    history.replaceState(null, '', cleanUrl);
+
+    if (errParam) {
+      this._deletePkceState(state);
       const desc = params.get('error_description') || errParam;
-      history.replaceState(null, '', window.location.pathname);
+      // Silent redirect returned login_required/interaction_required -> don't throw scary error,
+      // simply flag needsReauth so user can click once to sign back in!
+      if (saved?.silentRedirect || state.startsWith('od_sredir_')) {
+        this.authNeedsInteraction = true;
+        appLog.warn('OneDrive', `静默续签需要重新确认登录 (${errParam})`);
+        return false;
+      }
       throw new Error(`OneDrive 授权被拒绝: ${desc}`);
     }
 
-    if (!code || !state.startsWith('od_')) return false;
+    if (!code) return false;
 
-    const savedRaw = localStorage.getItem(PKCE_STATE_KEY) || sessionStorage.getItem(PKCE_STATE_KEY);
-    localStorage.removeItem(PKCE_STATE_KEY);
-    sessionStorage.removeItem(PKCE_STATE_KEY);
-    history.replaceState(null, '', window.location.pathname);
-
-    if (!savedRaw) {
+    if (!saved) {
       throw new Error('PKCE 状态已失效，请重新点击连接 OneDrive');
     }
-    const saved = JSON.parse(savedRaw);
-    if (saved.state !== state) {
-      throw new Error('OAuth state 校验不匹配');
-    }
 
-    await this._exchangeCode({
-      code,
-      verifier: saved.verifier,
-      clientId: saved.clientId,
-      authority: saved.authority,
-      redirectUri: saved.redirectUri
-    });
+    try {
+      await this._exchangeCode({
+        code,
+        verifier: saved.verifier,
+        clientId: saved.clientId,
+        authority: saved.authority,
+        redirectUri: saved.redirectUri
+      });
+      this._deletePkceState(state);
+    } catch (err) {
+      this._deletePkceState(state);
+      throw err;
+    }
 
     this.workspaceReady = false;
     this._refreshPromise = null;
-    appLog.info('OneDrive', 'OAuth 授权回调换取令牌成功');
+    this.authNeedsInteraction = false;
+    try {
+      localStorage.removeItem(SILENT_REDIR_COOLDOWN_KEY);
+    } catch {}
+    appLog.info('OneDrive', saved.silentRedirect ? '静默跳转续签令牌成功（无需手动登录）' : 'OAuth 授权回调换取令牌成功');
 
     // Notify main window via BroadcastChannel (works even when Microsoft COOP severs window.opener!)
     try {
@@ -208,7 +354,7 @@ export class OneDriveProvider {
     return true;
   }
 
-  async connect({ clientId, authority = 'consumers', useRedirect = false, reauth = false } = {}) {
+  async connect({ clientId, authority = 'consumers', useRedirect = false, reauth = false, switchAccount = false } = {}) {
     const cid = (clientId || this.auth?.clientId || '').trim();
     if (!cid) {
       throw new Error('请先填写 Microsoft Entra (Azure) 应用 Client ID');
@@ -220,23 +366,22 @@ export class OneDriveProvider {
     const redirectUri = getAppRedirectUri();
     const { verifier, challenge } = await createPkcePair();
     const state = `od_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+    const returnSearch = window.location.search || '';
 
-    const pkceRecord = JSON.stringify({ state, verifier, clientId: cid, authority: tenant, redirectUri, ts: Date.now() });
-    localStorage.setItem(PKCE_STATE_KEY, pkceRecord);
-    sessionStorage.setItem(PKCE_STATE_KEY, pkceRecord);
+    this._savePkceState({ state, verifier, clientId: cid, authority: tenant, redirectUri, returnSearch });
 
-    const authUrl = new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`);
-    authUrl.searchParams.set('client_id', cid);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set('response_mode', 'query');
-    authUrl.searchParams.set('scope', SCOPES);
-    authUrl.searchParams.set('state', state);
-    authUrl.searchParams.set('code_challenge', challenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    if (reauth || this.isConnected()) {
-      authUrl.searchParams.set('prompt', 'select_account');
-    }
+    // Only force account picker when explicitly switching accounts or already healthy;
+    // when recovering an expired session, pass login_hint so Microsoft re-approves with minimal friction!
+    const shouldSelectAccount = switchAccount || (reauth && !this.authNeedsInteraction);
+    const authUrl = this._buildAuthorizeUrl({
+      clientId: cid,
+      authority: tenant,
+      redirectUri,
+      state,
+      challenge,
+      prompt: shouldSelectAccount ? 'select_account' : '',
+      loginHint: shouldSelectAccount ? '' : this.auth?.accountName || ''
+    });
 
     const isMobileOrPwa =
       window.matchMedia('(display-mode: standalone)').matches ||
@@ -278,6 +423,7 @@ export class OneDriveProvider {
         this._saveAuth(newAuth);
         this.workspaceReady = false;
         this._refreshPromise = null;
+        this.authNeedsInteraction = false;
         try {
           await this._fetchProfileAndQuota().catch(() => {});
           await this.ensureWorkspace();
@@ -350,47 +496,270 @@ export class OneDriveProvider {
       code_verifier: verifier,
       scope: SCOPES
     });
-    const res = await fetchWithTimeout(
-      tokenUrl,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body
-      },
-      20000
-    );
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(`OneDrive 换取令牌失败: ${data.error_description || data.error || res.status}`);
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetchWithTimeout(
+          tokenUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body
+          },
+          25000
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.access_token) {
+          const now = Date.now();
+          this._saveAuth({
+            ...(this.auth || {}),
+            clientId,
+            authority,
+            redirectUri,
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || this.auth?.refreshToken || '',
+            expiresAt: now + (Number(data.expires_in || 3500) - 90) * 1000,
+            refreshTokenIssuedAt: now,
+            savedAt: now
+          });
+          this.authNeedsInteraction = false;
+          return;
+        }
+        if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+          await sleep(1000 * (attempt + 1));
+          continue;
+        }
+        throw new Error(`OneDrive 换取令牌失败: ${data.error_description || data.error || res.status}`);
+      } catch (err) {
+        lastErr = err;
+        if (String(err?.message || '').includes('OneDrive 换取令牌失败:')) throw err;
+        if (attempt < 2) {
+          appLog.warn('OneDrive', `换取令牌网络波动，第 ${attempt + 1} 次重试: ${err?.message || err}`);
+          await sleep(1200 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
     }
-    this._saveAuth({
-      ...(this.auth || {}),
-      clientId,
-      authority,
-      redirectUri,
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || this.auth?.refreshToken || '',
-      expiresAt: Date.now() + (Number(data.expires_in || 3500) - 90) * 1000,
-      savedAt: Date.now()
-    });
+    throw lastErr || new Error('OneDrive 换取令牌失败');
   }
 
-  // Single-flight token refresh with retry on transient cold-start network errors.
-  // Prevents concurrent startup API calls from double-spending Microsoft's single-use refresh token!
-  async _refreshAccessToken() {
+  // Tier 1 silent renewal: hidden iframe prompt=none (standard MSAL pattern to bypass SPA 24h refresh token cap!)
+  async _silentIframeRenew() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return null;
+    if (!this.auth?.clientId) return null;
+
+    const cid = this.auth.clientId;
+    const tenant = this.auth.authority || 'consumers';
+    const redirectUri = getAppRedirectUri();
+    const { verifier, challenge } = await createPkcePair();
+    const state = `od_silent_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+
+    const authUrl = this._buildAuthorizeUrl({
+      clientId: cid,
+      authority: tenant,
+      redirectUri,
+      state,
+      challenge,
+      prompt: 'none',
+      loginHint: this.auth?.accountName || ''
+    });
+
+    appLog.info('OneDrive', '尝试后台静默续签（绕过微软 SPA 24 小时令牌上限）...');
+
+    const cbResult = await new Promise((resolve) => {
+      let settled = false;
+      let ch = null;
+      const iframe = document.createElement('iframe');
+      iframe.style.cssText = 'position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;left:-9999px;top:-9999px;';
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.tabIndex = -1;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        if (ch) {
+          try { ch.close(); } catch {}
+        }
+        try { iframe.remove(); } catch {}
+        resolve(result);
+      };
+
+      const onPayload = (payload) => {
+        if (payload?.type === 'clouddrop_onedrive_silent_cb' && payload.state === state) {
+          finish(payload);
+        }
+      };
+
+      const onMsg = (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        onPayload(ev.data);
+      };
+
+      window.addEventListener('message', onMsg);
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+          ch.onmessage = (ev) => onPayload(ev.data);
+        }
+      } catch {}
+
+      const timer = setTimeout(() => {
+        finish({ timeout: true });
+      }, 8500);
+
+      iframe.src = authUrl.toString();
+      document.body.appendChild(iframe);
+    });
+
+    if (cbResult?.code) {
+      await this._exchangeCode({
+        code: cbResult.code,
+        verifier,
+        clientId: cid,
+        authority: tenant,
+        redirectUri
+      });
+      try {
+        localStorage.removeItem(SILENT_REDIR_COOLDOWN_KEY);
+      } catch {}
+      appLog.info('OneDrive', '后台静默续签成功！已自动刷新 24 小时会话');
+      return this.auth.accessToken;
+    }
+
+    const reason = cbResult?.timeout ? 'iframe 超时（可能受第三方 Cookie 限制）' : cbResult?.error || 'unknown';
+    appLog.warn('OneDrive', `后台静默续签未命中: ${reason}`);
+    return null;
+  }
+
+  _canSafelySilentRedirect() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    if (window.self !== window.top) return false;
+    if (!this.auth?.clientId) return false;
+    try {
+      const lastTry = Number(localStorage.getItem(SILENT_REDIR_COOLDOWN_KEY) || 0);
+      if (Date.now() - lastTry < SILENT_REDIR_COOLDOWN_MS) return false;
+    } catch {
+      return false;
+    }
+    // Never interrupt active typing, staged files, open modals, or active file transfers
+    const composer = document.getElementById('composer-input');
+    if (composer && composer.value && composer.value.trim().length > 0) return false;
+    if (document.querySelector('#staged-files .staged-chip')) return false;
+    if (document.getElementById('settings-modal')?.classList.contains('open')) return false;
+    if (document.getElementById('lightbox')?.classList.contains('open')) return false;
+    const activeBars = document.querySelectorAll('[data-progress-track]');
+    for (const bar of activeBars) {
+      if (bar.style.display !== 'none' && bar.offsetParent !== null) return false;
+    }
+    return true;
+  }
+
+  // Tier 2 silent renewal: first-party prompt=none top-level bounce when 3rd-party cookies block iframes!
+  async _trySilentTopLevelRedirect() {
+    if (!this._canSafelySilentRedirect()) return false;
+    const cid = this.auth.clientId;
+    const tenant = this.auth.authority || 'consumers';
+    const redirectUri = getAppRedirectUri();
+    const { verifier, challenge } = await createPkcePair();
+    const state = `od_sredir_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+    const returnSearch = window.location.search || '';
+
+    this._savePkceState({
+      state,
+      verifier,
+      clientId: cid,
+      authority: tenant,
+      redirectUri,
+      returnSearch,
+      silentRedirect: true
+    });
+    try {
+      localStorage.setItem(SILENT_REDIR_COOLDOWN_KEY, String(Date.now()));
+    } catch {}
+
+    const authUrl = this._buildAuthorizeUrl({
+      clientId: cid,
+      authority: tenant,
+      redirectUri,
+      state,
+      challenge,
+      prompt: 'none',
+      loginHint: this.auth?.accountName || ''
+    });
+
+    appLog.info('OneDrive', 'iframe 静默续签受限，正在尝试第一方无感续签...');
+    window.location.href = authUrl.toString();
+    return true;
+  }
+
+  _maybeScheduleProactiveRenew() {
+    if (this._proactiveRenewPromise || !this.auth?.clientId) return;
+    const issuedAt = this.auth.refreshTokenIssuedAt || this.auth.savedAt || 0;
+    if (!issuedAt || Date.now() - issuedAt < PROACTIVE_RENEW_AFTER_MS) return;
+    if (Date.now() - this._lastProactiveAttemptAt < 30 * 60 * 1000) return;
+
+    this._lastProactiveAttemptAt = Date.now();
+    this._proactiveRenewPromise = this._silentIframeRenew()
+      .catch(() => null)
+      .finally(() => {
+        this._proactiveRenewPromise = null;
+      });
+  }
+
+  // Single-flight + cross-tab Web Lock token refresh with automatic 24h SPA silent renewal!
+  async _refreshAccessToken({ failedToken = '' } = {}) {
     if (this._refreshPromise) {
       return this._refreshPromise;
     }
 
-    this._refreshPromise = (async () => {
-      // Re-read storage first in case another tab/window already rotated the token
+    this._refreshPromise = withCrossTabRefreshLock(async () => {
+      // Re-read storage inside cross-tab lock in case a sibling window already rotated the token
       const latest = this._loadAuth();
       if (latest) this.auth = latest;
-      if (this.auth?.accessToken && Date.now() < (this.auth.expiresAt || 0)) {
+      if (
+        this.auth?.accessToken &&
+        this.auth.accessToken !== failedToken &&
+        Date.now() < (this.auth.expiresAt || 0)
+      ) {
+        this.authNeedsInteraction = false;
+        this._maybeScheduleProactiveRenew();
         return this.auth.accessToken;
       }
 
+      const trySilentRecovery = async (causeDetail) => {
+        // Tier 1: hidden iframe prompt=none (0 flicker, 0 clicks)
+        try {
+          const renewed = await this._silentIframeRenew();
+          if (renewed) return renewed;
+        } catch (silentErr) {
+          appLog.warn('OneDrive', `静默续签异常: ${silentErr?.message || silentErr}`);
+        }
+        // Tier 2: guarded first-party top-level prompt=none bounce (bypasses 3rd-party cookie blocking)
+        try {
+          const redirected = await this._trySilentTopLevelRedirect();
+          if (redirected) {
+            const navErr = new Error('正在自动恢复 OneDrive 登录状态...');
+            navErr.code = 'AUTH_SILENT_REDIRECTING';
+            throw navErr;
+          }
+        } catch (e) {
+          if (e?.code === 'AUTH_SILENT_REDIRECTING') throw e;
+        }
+        this.authNeedsInteraction = true;
+        const err = new Error(`OneDrive 登录已过期，请点击一键恢复登录 (${causeDetail})`);
+        err.code = 'AUTH_EXPIRED';
+        throw err;
+      };
+
       if (!this.auth?.refreshToken || !this.auth?.clientId) {
+        if (this.auth?.clientId) {
+          return trySilentRecovery('缺少刷新令牌');
+        }
+        this.authNeedsInteraction = true;
         const err = new Error('OneDrive 会话已过期，请重新连接');
         err.code = 'AUTH_EXPIRED';
         throw err;
@@ -405,6 +774,7 @@ export class OneDriveProvider {
         scope: SCOPES
       });
 
+      const backoffMs = [1000, 2500, 5000];
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -415,41 +785,49 @@ export class OneDriveProvider {
               headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
               body
             },
-            20000
+            25000
           );
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.access_token) {
+            const now = Date.now();
             this._saveAuth({
               ...this.auth,
               accessToken: data.access_token,
               refreshToken: data.refresh_token || this.auth.refreshToken,
-              expiresAt: Date.now() + (Number(data.expires_in || 3500) - 90) * 1000,
-              savedAt: Date.now()
+              expiresAt: now + (Number(data.expires_in || 3500) - 90) * 1000,
+              refreshTokenIssuedAt: this.auth.refreshTokenIssuedAt || this.auth.savedAt || now,
+              savedAt: now
             });
+            this.authNeedsInteraction = false;
             appLog.info('OneDrive', '访问令牌静默刷新成功');
+            this._maybeScheduleProactiveRenew();
             return this.auth.accessToken;
           }
-          // Transient Microsoft 5xx -> retry
-          if (res.status >= 500 && attempt < 2) {
-            await sleep(700 * (attempt + 1));
+          // Transient Microsoft 408 / 429 / 5xx -> retry cleanly without breaking auth!
+          if ((res.status === 408 || res.status === 429 || res.status >= 500) && attempt < 2) {
+            const retrySec = Number(res.headers.get('Retry-After') || 0);
+            await sleep(retrySec > 0 ? Math.min(10000, retrySec * 1000) : backoffMs[attempt]);
             continue;
           }
-          const err = new Error(`OneDrive 刷新令牌失败: ${data.error_description || data.error || res.status}`);
-          err.code = 'AUTH_EXPIRED';
-          throw err;
+          if (isOAuthGrantError(res.status, data)) {
+            const detail = data.error || `HTTP ${res.status}`;
+            appLog.warn('OneDrive', `刷新令牌已到期 (${detail})，自动触发静默续签`);
+            return await trySilentRecovery(detail);
+          }
+          throw new Error(`OneDrive 刷新令牌临时错误 (HTTP ${res.status})`);
         } catch (err) {
           lastErr = err;
-          if (err?.code === 'AUTH_EXPIRED') throw err;
+          if (err?.code === 'AUTH_EXPIRED' || err?.code === 'AUTH_SILENT_REDIRECTING') throw err;
           if (attempt < 2) {
             appLog.warn('OneDrive', `刷新令牌网络波动，第 ${attempt + 1} 次重试: ${err?.message || err}`);
-            await sleep(800 * (attempt + 1));
+            await sleep(backoffMs[attempt]);
             continue;
           }
           throw err;
         }
       }
       throw lastErr || new Error('OneDrive 刷新令牌失败');
-    })();
+    });
 
     try {
       return await this._refreshPromise;
@@ -459,7 +837,9 @@ export class OneDriveProvider {
   }
 
   async _ensureToken() {
+    // Re-sync from localStorage if another tab updated tokens recently
     if (this.auth?.accessToken && Date.now() < (this.auth.expiresAt || 0)) {
+      this._maybeScheduleProactiveRenew();
       return this.auth.accessToken;
     }
     return this._refreshAccessToken();
@@ -469,6 +849,10 @@ export class OneDriveProvider {
     this._saveAuth(null);
     this.workspaceReady = false;
     this._refreshPromise = null;
+    this.authNeedsInteraction = false;
+    try {
+      localStorage.removeItem(SILENT_REDIR_COOLDOWN_KEY);
+    } catch {}
   }
 
   async _graphFetch(pathOrUrl, options = {}, allow404 = false) {
@@ -489,10 +873,9 @@ export class OneDriveProvider {
           },
           25000
         );
-        if (res.status === 401 && this.auth?.refreshToken) {
-          // Force refresh once via single-flight lock
-          if (this.auth) this.auth.expiresAt = 0;
-          const newToken = await this._refreshAccessToken();
+        if (res.status === 401 && (this.auth?.refreshToken || this.auth?.clientId)) {
+          // Force refresh once via cross-tab single-flight lock (passing failedToken to avoid clobbering newer tab tokens)
+          const newToken = await this._refreshAccessToken({ failedToken: token });
           res = await fetchWithTimeout(
             url,
             {
@@ -517,7 +900,11 @@ export class OneDriveProvider {
         return res;
       } catch (err) {
         lastErr = err;
-        if (err?.code === 'AUTH_EXPIRED' || String(err?.message || '').includes('OneDrive API 错误 (4')) {
+        if (
+          err?.code === 'AUTH_EXPIRED' ||
+          err?.code === 'AUTH_SILENT_REDIRECTING' ||
+          String(err?.message || '').includes('OneDrive API 错误 (4')
+        ) {
           throw err;
         }
         if (attempt < 2) {
